@@ -4,6 +4,7 @@
 #include "tesworld/TerrainMaterial.h"
 #include "tesworld/Texture.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -22,8 +23,6 @@ namespace tesworld::texture
 		// colour * gain + bias, after the tint.
 		float gain{ 1.0f };
 		float bias{ 0.0f };
-		// Where no layer paints.
-		Vec3 fallbackAlbedo{ 0.45f, 0.42f, 0.36f };
 	};
 
 	struct TerrainBakeRequest
@@ -37,6 +36,8 @@ namespace tesworld::texture
 		std::uint32_t material{ 0 };
 		Format diffuseFormat{ Format::BC7 };
 		Format normalFormat{ Format::BC7 };
+		// Set, a bake still waiting for the GPU calls back at once, with an error.
+		const std::atomic<bool>* cancel{ nullptr };
 	};
 
 	struct TerrainBakeResult
