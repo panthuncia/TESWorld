@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tesworld/Math.h"
+#include "tesworld/NifMotion.h"
 
 #include <array>
 #include <cstdint>
@@ -108,7 +109,8 @@ namespace tesworld::nif
 		std::vector<std::uint16_t> bodyParts;
 		Shader shader;
 		bool skinned{ false };
-		std::optional<Skin> skin;  // Skins::Kept
+		std::optional<Skin> skin;  // Skins::Kept and Moving
+		int node{ -1 };            // Skins::Moving: one of its own, where its corners are
 	};
 
 	// A node of a model, where its parent has it.
@@ -117,14 +119,20 @@ namespace tesworld::nif
 		std::string name;
 		int parent{ -1 };  // one before it; -1 for the root, whose own transform isn't applied
 		Transform local;
+		bool hidden{ false };
 	};
 
 	struct Model
 	{
 		std::vector<Shape> shapes;
-		// Skins::Kept only: all of its nodes, hidden ones too, and the node of a skeleton it says it's worn on ("Prn").
+		// Skins::Kept and Moving only: all of its nodes, hidden ones too, the node of a skeleton it says it's worn on ("Prn"), and the
+		// behaviour project it says moves it.
 		std::vector<Node> nodes;
 		std::string wornOn;
+		std::string behavior;
+		// Whether it has controllers, but for those of particles: not of Skins::Stored. What they do is read for Skins::Moving only.
+		bool controlled{ false };
+		std::vector<Sequence> sequences;
 		// Shapes left out: hidden, collision, editor markers, particles, or geometry nifly can't read.
 		std::uint32_t skippedShapes{ 0 };
 	};
@@ -135,6 +143,7 @@ namespace tesworld::nif
 		Stored,  // as they are
 		Posed,   // where the model's own bones hold them, so an outfit's parts are together
 		Kept,    // as they are, with what hangs them on bones, for a skeleton of another file
+		Moving,  // the same, for the model's own nodes: each shape is one too, those that a controller may show are there, and it says how they move
 	};
 
 	// A block is read once, however often a damaged file lists it.

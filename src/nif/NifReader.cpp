@@ -1,4 +1,5 @@
 #include "tesworld/Nif.h"
+#include "NifMotionReader.h"
 
 #include <algorithm>
 #include <cctype>
@@ -153,16 +154,16 @@ namespace tesworld::nif
 		};
 		using NodeTransforms = std::map<const nifly::NiObject*, Placed>;
 
-		// Every node of the model, hidden ones too: a bone needn't be seen.
-		NodeTransforms PlaceNodes(nifly::NifFile& a_nif, nifly::NiNode* a_root, std::vector<Node>& a_listed)
+		// Every node of the model, hidden ones too: a bone needn't be seen. a_shapes: and its shapes.
+		NodeTransforms PlaceNodes(nifly::NifFile& a_nif, nifly::NiNode* a_root, std::vector<Node>& a_listed, bool a_shapes)
 		{
 			NodeTransforms nodes{ { a_root, {} } };
 			a_listed.push_back({ .name = a_root->name.get() });
 			Traversal(a_nif, [&](nifly::NiAVObject* a_object, const Transform& a_parentToModel, nifly::NiNode* a_parent) {
-				if (auto* node = dynamic_cast<nifly::NiNode*>(a_object)) {
-					const auto local = FromNifly(node->GetTransformToParent());
-					nodes.emplace(node, Placed{ a_parentToModel * local, static_cast<int>(a_listed.size()) });
-					a_listed.push_back({ node->name.get(), nodes.at(a_parent).number, local });
+				if (dynamic_cast<nifly::NiNode*>(a_object) || (a_shapes && dynamic_cast<nifly::NiShape*>(a_object))) {
+					const auto local = FromNifly(a_object->GetTransformToParent());
+					nodes.emplace(a_object, Placed{ a_parentToModel * local, static_cast<int>(a_listed.size()) });
+					a_listed.push_back({ a_object->name.get(), nodes.at(a_parent).number, local, (a_object->flags & 0x1u) != 0 });
 				}
 				return Into::All;
 			}).Run(a_root);
@@ -276,8 +277,9 @@ namespace tesworld::nif
 			shape.skinned = a_shape->IsSkinned();
 			shape.shader = ReadShader(a_nif, a_shape);
 
+			if (a_skins == Skins::Moving) if (const auto own = a_nodes.find(a_shape); own != a_nodes.end()) shape.node = own->second.number;
 			// Skinned geometry is posed by its bones, not its nodes; the bind pose is the closest static form.
-			const auto transform = shape.skinned ? Transform{} : a_toModel * FromNifly(a_shape->GetTransformToParent());
+			const auto transform = shape.skinned || shape.node >= 0 ? Transform{} : a_toModel * FromNifly(a_shape->GetTransformToParent());
 			shape.positions.reserve(positions.size());
 			for (const auto& p : positions) {
 				shape.positions.push_back(transform.Apply({ p.x, p.y, p.z }));
@@ -338,16 +340,33 @@ namespace tesworld::nif
 				return;
 			}
 			if (shape.skinned && a_skins == Skins::Posed) Pose(a_nif, a_shape, a_nodes, shape);
-			if (shape.skinned && a_skins == Skins::Kept) shape.skin = SkinOf(a_nif, a_shape, a_nodes, shape.positions.size());
+			if (shape.skinned && (a_skins == Skins::Kept || a_skins == Skins::Moving)) shape.skin = SkinOf(a_nif, a_shape, a_nodes, shape.positions.size());
 			a_model.shapes.push_back(std::move(shape));
+		}
+
+		bool IsControlled(nifly::NifFile& a_nif)
+		{
+			auto& header = a_nif.GetHeader();
+			for (std::uint32_t id = 0; id < header.GetNumBlocks(); ++id) {
+				if (auto* block = header.GetBlock<nifly::NiTimeController>(id); block && !std::string_view(block->GetBlockName()).starts_with("NiPSys")) return true;
+			}
+			return false;
 		}
 
 		void ReadShapes(nifly::NifFile& a_nif, nifly::NiNode* a_root, Model& a_model, const NodeTransforms& a_nodes, Skins a_skins)
 		{
+			std::set<int> shown;  // hidden, until a controller shows them
+			for (const auto& sequence : a_model.sequences) {
+				for (const auto& motion : sequence.motions) if (motion.what == Moves::Seen) shown.insert(motion.node);
+			}
 			Traversal(a_nif, [&](nifly::NiAVObject* a_object, const Transform& a_parentToModel) {
 				auto* shape = dynamic_cast<nifly::NiShape*>(a_object);
 				// Hidden objects (flag bit 0) and editor markers never render.
-				if ((a_object->flags & 0x1u) != 0 || IsEditorOnly(a_object->name.get())) {
+				const auto hidden = (a_object->flags & 0x1u) != 0 && [&] {
+					const auto node = shown.empty() ? a_nodes.end() : a_nodes.find(a_object);
+					return node == a_nodes.end() || !shown.contains(node->second.number);
+				}();
+				if (hidden || IsEditorOnly(a_object->name.get())) {
 					if (shape) ++a_model.skippedShapes;
 					return Into::None;
 				}
@@ -459,11 +478,21 @@ namespace tesworld::nif
 			}
 			Model model;
 			if (auto* root = nif.GetRootNode()) {
-				const auto nodes = a_skins != Skins::Stored ? PlaceNodes(nif, root, model.nodes) : NodeTransforms{};
-				if (a_skins != Skins::Kept) model.nodes.clear();
+				const auto nodes = a_skins != Skins::Stored ? PlaceNodes(nif, root, model.nodes, a_skins == Skins::Moving) : NodeTransforms{};
+				const auto told = a_skins == Skins::Kept || a_skins == Skins::Moving;
+				if (!told) model.nodes.clear();
+				if (a_skins != Skins::Stored) model.controlled = IsControlled(nif);
+				if (a_skins == Skins::Moving && model.controlled) {
+					std::map<const nifly::NiObject*, int> numbers;
+					for (const auto& [object, placed] : nodes) numbers.emplace(object, placed.number);
+					model.sequences = ReadSequences(nif, numbers);
+				}
 				ReadShapes(nif, root, model, nodes, a_skins);
 				for (auto& extra : root->extraDataRefs) {
-					const auto* text = a_skins == Skins::Kept ? nif.GetHeader().GetBlock<nifly::NiStringExtraData>(extra) : nullptr;
+					if (!told) break;
+					const auto* graph = nif.GetHeader().GetBlock<nifly::BSBehaviorGraphExtraData>(extra);
+					if (graph) model.behavior = graph->behaviorGraphFile.get();
+					const auto* text = nif.GetHeader().GetBlock<nifly::NiStringExtraData>(extra);
 					if (text && text->name.get() == "Prn") model.wornOn = text->stringData.get();
 				}
 			}

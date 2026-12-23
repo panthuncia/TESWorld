@@ -5,10 +5,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
@@ -45,6 +47,44 @@ namespace
 		assert(a_nif.Save(output) == 0);
 		const auto text = output.str();
 		return { text.begin(), text.end() };
+	}
+
+	Curve CurveOf(Curve::Kind a_kind, std::vector<float> a_values)
+	{
+		Curve curve{ .kind = a_kind, .stop = static_cast<float>(a_values.size() - 1) };
+		for (std::size_t i = 0; i < a_values.size(); ++i) curve.keys.push_back({ .time = static_cast<float>(i), .value = { a_values[i] } });
+		return curve;
+	}
+
+	void TestCurves()
+	{
+		const auto at = [](const Curve& a_curve, float a_time) { return a_curve.At(a_time)[0]; };
+		const auto steps = CurveOf(Curve::Kind::Step, { 0, 1, 3 }), line = CurveOf(Curve::Kind::Linear, { 0, 1, 3 });
+		assert(at(steps, 0.9f) == 0 && at(steps, 1.0f) == 1 && at(steps, 1.9f) == 1 && at(steps, 9) == 3 && at(steps, -9) == 0);
+		assert(Near(at(line, 0.5f), 0.5f) && Near(at(line, 1.25f), 1.5f) && at(line, -1) == 0 && at(line, 5) == 3);
+		// Along its keys' tangents: up out of one key and down into the next, for the whole way between them.
+		auto bent = CurveOf(Curve::Kind::Smooth, { 0, 0 });
+		bent.keys[0].out[0] = 4;
+		bent.keys[1].in[0] = -4;
+		assert(Near(at(bent, 0.5f), 1) && Near(at(bent, 0.25f), 0.75f) && at(bent, 1) == 0);
+		bent.keys[1].time = 10;
+		assert(Near(at(bent, 5), 1));
+		// Four points of a B-spline are a Bezier's. A straight run of them where the curve has them evenly is a line.
+		assert(Near(at(CurveOf(Curve::Kind::Spline, { 1, 5, 2, 7 }), 1.5f), (1 + 3 * 5 + 3 * 2 + 7) / 8.0f));
+		const auto spline = CurveOf(Curve::Kind::Spline, { 0, 1 / 3.0f, 1, 2, 3, 11 / 3.0f, 4 });
+		for (float time = 0; time <= 6; time += 0.25f) assert(Near(at(spline, time), time / 6 * 4));
+		// From one end of a turn to the other the short way, evenly.
+		const auto half = std::sqrt(0.5f);
+		const Curve turn{ .turns = true, .keys = { { .time = 0, .value = { 1, 0, 0, 0 } }, { .time = 1, .value = { -half, 0, 0, -half } } } };
+		const auto third = turn.At(1 / 3.0f);
+		assert(Near(third[0], std::cos(0.2617994f)) && Near(third[3], std::sin(0.2617994f)));
+
+		const Timing round{ .start = 1, .stop = 3, .cycle = Cycle::Loop };
+		assert(Near(round.At(1.5), 1.5f) && Near(round.At(3.5), 1.5f) && Near(round.At(0), 2) && round.Seconds() == 2);
+		const Timing back{ .start = 0, .stop = 2, .frequency = 2, .cycle = Cycle::Reverse };
+		assert(Near(back.At(0.5), 1) && Near(back.At(1.25), 1.5f) && Near(back.At(2.25), 0.5f) && back.Seconds() == 2);
+		const Timing once{ .start = 0, .stop = 2, .phase = 0.5f, .backwards = true };
+		assert(Near(once.At(0), 1.5f) && once.At(9) == 0);
 	}
 
 	// The writer makes neither skinned shapes nor effects, so nifly does.
@@ -84,6 +124,10 @@ namespace
 		worn->name.get() = "Prn";
 		worn->stringData.get() = "SHIELD";
 		nif.AssignExtraData(nif.GetRootNode(), std::move(worn));
+		auto graph = std::make_unique<nifly::BSBehaviorGraphExtraData>();
+		graph->name.get() = "BGED";
+		graph->behaviorGraphFile.get() = "AuxBones\\Tail\\TailProject.hkx";
+		nif.AssignExtraData(nif.GetRootNode(), std::move(graph));
 		const auto bytes = Saved(nif);
 
 		std::string error;
@@ -98,7 +142,7 @@ namespace
 
 		// Kept, the shape is as it's stored, and says what its bones do: the same as posing it by them.
 		const auto kept = ReadModel(bytes, &error, Skins::Kept);
-		assert(kept && kept->shapes.size() == 1 && kept->shapes[0].skin && kept->nodes.size() == 3 && kept->wornOn == "SHIELD");
+		assert(kept && kept->shapes.size() == 1 && kept->shapes[0].skin && kept->nodes.size() == 3 && kept->wornOn == "SHIELD" && kept->behavior == "AuxBones\\Tail\\TailProject.hkx" && posed->behavior.empty());
 		const auto& nodes = kept->nodes;
 		assert(nodes[0].parent == -1 && nodes[1].name == "Hip" && nodes[1].parent == 0 && nodes[2].name == "Hand" && nodes[2].parent == 1 && at(nodes[2].local.translation, 20, 0, 0));
 		const auto& skin = *kept->shapes[0].skin;
@@ -295,11 +339,269 @@ namespace
 		const auto ended = ReadCollision(std::vector<std::uint8_t>(text.begin(), text.end()));
 		assert(ended && ended->shapes.empty() && ended->left.contains("too many shapes"));
 	}
+
+	// A lid that opens about two axes, with a shape on it that's hidden until then, a glow that comes and goes, and a texture that
+	// always runs over it.
+	struct Moving
+	{
+		nifly::NifFile nif;
+		nifly::NiNode* lid{ nullptr };
+		nifly::NiShape* door{ nullptr };
+		nifly::NiShape* ghost{ nullptr };
+		nifly::NiControllerSequence* open{ nullptr };
+		nifly::NiControllerManager* manager{ nullptr };
+		nifly::NiTransformData* turned{ nullptr };
+		nifly::BSEffectShaderPropertyFloatController* runs{ nullptr };
+
+		template <class T>
+		std::pair<T*, std::uint32_t> Add()
+		{
+			auto block = std::make_unique<T>();
+			auto* raw = block.get();
+			return { raw, nif.GetHeader().AddBlock(std::move(block)) };
+		}
+
+		template <class T>
+		static void Keys(nifly::NiAnimationKeyGroup<T>& a_to, nifly::NiKeyType a_type, std::initializer_list<std::pair<float, T>> a_keys)
+		{
+			a_to.SetInterpolationType(a_type);
+			for (const auto& [time, value] : a_keys) {
+				nifly::NiAnimationKey<T> key;
+				key.type = a_type;
+				key.time = time;
+				key.value = value;
+				a_to.AddKey(key);
+			}
+		}
+
+		std::uint32_t Number(std::initializer_list<std::pair<float, float>> a_keys)
+		{
+			const auto [data, dataId] = Add<nifly::NiFloatData>();
+			Keys(data->data, nifly::LINEAR_KEY, a_keys);
+			const auto [interpolator, id] = Add<nifly::NiFloatInterpolator>();
+			interpolator->dataRef.index = dataId;
+			return id;
+		}
+
+		void Link(const char* a_node, std::uint32_t a_interpolator, std::uint32_t a_controller, const char* a_type)
+		{
+			nifly::ControllerLink link;
+			link.nodeName.get() = a_node;
+			link.ctrlType.get() = a_type;
+			link.interpolatorRef.index = a_interpolator;
+			link.controllerRef.index = a_controller;
+			open->controlledBlocks.push_back(link);
+		}
+
+		Moving()
+		{
+			nif.Create(nifly::NiVersion::getSSE());
+			nifly::MatTransform hinge;
+			hinge.translation = { 0, 0, 50 };
+			lid = nif.AddNode("Lid", hinge);
+			const std::vector<nifly::Vector3> positions{ { 0, 0, 0 }, { 10, 0, 0 }, { 0, 10, 0 } };
+			const std::vector<nifly::Triangle> triangles{ { 0, 1, 2 } };
+			const std::vector<nifly::Vector2> uvs{ { 0, 0 }, { 1, 0 }, { 0, 1 } };
+			door = nif.CreateShapeFromData("Door", &positions, &triangles, &uvs);
+			nif.SetParentNode(door, lid);
+			ghost = nif.CreateShapeFromData("Ghost", &positions, &triangles, &uvs);
+			nif.SetParentNode(ghost, lid);
+			ghost->flags |= 1u;
+			const auto [effect, effectId] = Add<nifly::BSEffectShaderProperty>();
+			door->ShaderPropertyRef()->index = effectId;
+
+			const auto [many, manyId] = Add<nifly::NiMultiTargetTransformController>();
+			many->targetRef.index = nif.GetBlockID(nif.GetRootNode());
+			const auto [sees, seesId] = Add<nifly::NiVisController>();
+			sees->targetRef.index = nif.GetBlockID(ghost);
+			sees->managerControlled = true;
+			const auto [glows, glowsId] = Add<nifly::BSEffectShaderPropertyFloatController>();
+			glows->targetRef.index = effectId;
+			glows->managerControlled = true;
+			glows->typeOfControlledVariable = 5;
+			const auto [running, runsId] = Add<nifly::BSEffectShaderPropertyFloatController>();
+			runs = running;
+			runs->targetRef.index = effectId;
+			runs->typeOfControlledVariable = 6;
+			runs->flags = 1u << 3;
+			runs->startTime = 0;
+			runs->stopTime = 4;
+			runs->interpolatorRef.index = Number({ { 0.0f, 0.0f }, { 4.0f, 1.0f } });
+			effect->controllerRef.index = runsId;
+
+			const auto [turns, turnsId] = Add<nifly::NiTransformData>();
+			turned = turns;
+			turned->rotationType = nifly::XYZ_ROTATION_KEY;
+			constexpr auto kQuarter = 1.5707963f;
+			Keys(turned->xRotations, nifly::LINEAR_KEY, { { 0.0f, 0.0f }, { 2.0f, kQuarter } });
+			Keys(turned->zRotations, nifly::LINEAR_KEY, { { 0.0f, 0.0f }, { 2.0f, kQuarter } });
+			const auto [moves, movesId] = Add<nifly::NiTransformInterpolator>();
+			moves->dataRef.index = turnsId;
+			// Those that aren't said.
+			moves->translation = { -3.4028235e38f, -3.4028235e38f, -3.4028235e38f };
+			moves->scale = -3.4028235e38f;
+			const auto [shown, shownId] = Add<nifly::NiBoolData>();
+			Keys<std::uint8_t>(shown->data, nifly::LINEAR_KEY, { { 0.0f, std::uint8_t{ 0 } }, { 1.0f, std::uint8_t{ 1 } } });
+			const auto [truth, truthId] = Add<nifly::NiBoolInterpolator>();
+			truth->dataRef.index = shownId;
+
+			const auto [sequence, sequenceId] = Add<nifly::NiControllerSequence>();
+			open = sequence;
+			open->name.get() = "Open";
+			open->cycleType = nifly::CYCLE_CLAMP;
+			open->frequency = 1;
+			open->stopTime = 2;
+			Link("Lid", movesId, manyId, "NiTransformController");
+			Link("Ghost", truthId, seesId, "NiVisController");
+			Link("Door", Number({ { 0.0f, 0.0f }, { 2.0f, 1.0f } }), glowsId, "BSEffectShaderPropertyFloatController");
+			Link("Nobody", movesId, manyId, "NiTransformController");
+			const auto [managing, managerId] = Add<nifly::NiControllerManager>();
+			manager = managing;
+			manager->targetRef.index = nif.GetBlockID(nif.GetRootNode());
+			manager->controllerSequenceRefs.AddBlockRef(sequenceId);
+			nif.GetRootNode()->controllerRef.index = managerId;
+		}
+
+		// What's read of it.
+		Model Read(Skins a_skins = Skins::Moving)
+		{
+			std::string error;
+			auto model = ReadModel(Saved(nif), &error, a_skins);
+			assert(model);
+			return std::move(*model);
+		}
+	};
+
+	void TestMoving()
+	{
+		Moving from;
+		const auto model = from.Read();
+		// Nobody else sees any of it: the hidden shape isn't there, and shapes are where the model has them.
+		for (const auto skins : { Skins::Stored, Skins::Posed, Skins::Kept }) {
+			const auto still = from.Read(skins);
+			assert(still.shapes.size() == 1 && still.skippedShapes == 1 && still.sequences.empty() && Near(still.shapes[0].positions[0].z, 50) && still.shapes[0].node == -1);
+			assert(still.controlled == (skins != Skins::Stored));
+		}
+		assert(model.controlled && model.shapes.size() == 2 && model.nodes.size() == 4 && model.sequences.size() == 2);
+		const auto lid = static_cast<std::size_t>(std::ranges::find(model.nodes, "Lid", &Node::name) - model.nodes.begin()), ghost = static_cast<std::size_t>(std::ranges::find(model.nodes, "Ghost", &Node::name) - model.nodes.begin());
+		const auto& door = model.shapes[0];
+		assert(door.name == "Door" && model.nodes[static_cast<std::size_t>(door.node)].name == "Door" && model.nodes[static_cast<std::size_t>(door.node)].parent == static_cast<int>(lid) && door.positions[0].z == 0);
+		const auto &open = model.sequences[0], &always = model.sequences[1];
+		assert(open.name == "Open" && open.seconds == 2 && !open.loops && (open.left == std::map<std::string, std::uint32_t>{ { "NiMultiTargetTransformController", 1 } }));
+		assert(always.name.empty() && always.seconds == 4 && always.loops && always.motions.size() == 1);
+
+		const Played shut[]{ { &open, 0 } }, half[]{ { &open, 1 } }, whole[]{ { &open, 2 } };
+		assert(NodesAt(model.nodes, {})[ghost].scale == 0 && NodesAt(model.nodes, shut)[ghost].scale == 0 && NodesAt(model.nodes, half)[ghost].scale == 1);
+		// A quarter about X, then one about Z: what pointed along Y points up, and what pointed along X points along Y.
+		const auto opened = NodesAt(model.nodes, whole)[lid];
+		const auto up = opened.RotateVector({ 0, 1, 0 }), along = opened.RotateVector({ 1, 0, 0 });
+		assert(Near(up.z, 1) && Near(along.y, 1) && Near(opened.translation.z, 50) && opened.scale == 1);
+		const auto look = [&](std::span<const Played> a_played) {
+			std::map<int, Shader> shaders{ { door.node, door.shader } };
+			LooksAt(a_played, shaders);
+			return shaders.at(door.node);
+		};
+		assert(Near(look(half).effectColor.w, 0.5f) && look(half).uvOffset.x == door.shader.uvOffset.x);
+		const Played both[]{ { &always, 5 }, { &open, 1 } };
+		assert(Near(look(both).uvOffset.x, 0.25f) && Near(look(both).effectColor.w, 0.5f));
+
+		// By points of a spline, packed: from one place to another.
+		{
+			Moving splined;
+			const auto [data, dataId] = splined.Add<nifly::NiBSplineData>();
+			for (short point : { 0, 0, 0, 0, 0, 0, 32767, 0, 0, 32767, 0, 0 }) data->shortControlPoints.push_back(point);
+			const auto [basis, basisId] = splined.Add<nifly::NiBSplineBasisData>();
+			basis->numControlPoints = 4;
+			const auto [moves, movesId] = splined.Add<nifly::NiBSplineCompTransformInterpolator>();
+			moves->startTime = 0;
+			moves->stopTime = 2;
+			moves->splineDataRef.index = dataId;
+			moves->basisDataRef.index = basisId;
+			moves->rotationOffset = moves->scaleOffset = 0xFFFF;
+			moves->translationBias = 10;
+			moves->translationMultiplier = 8;
+			splined.open->controlledBlocks[0].interpolatorRef.index = movesId;
+			const auto moved = splined.Read();
+			const Played middle[]{ { &moved.sequences[0], 1 } };
+			const auto place = NodesAt(moved.nodes, middle)[lid].translation;
+			assert(Near(place.x, 14) && Near(place.y, 10));
+			// Points that aren't there move nothing.
+			basis->numControlPoints = 5;
+			const auto lost = splined.Read();
+			const Played same[]{ { &lost.sequences[0], 1 } };
+			assert(Near(NodesAt(lost.nodes, same)[lid].translation.x, 0));
+		}
+		// Numbers that are none, a controller after itself, a sequence listed twice and times out of order.
+		{
+			Moving damaged;
+			damaged.runs->nextControllerRef.index = damaged.nif.GetBlockID(damaged.runs);
+			damaged.manager->controllerSequenceRefs.AddBlockRef(damaged.nif.GetBlockID(damaged.open));
+			auto wrong = damaged.turned->xRotations.GetKey(0);
+			wrong.time = std::numeric_limits<float>::quiet_NaN();
+			damaged.turned->xRotations.AddKey(wrong);
+			wrong.time = 1;
+			wrong.value = std::numeric_limits<float>::infinity();
+			damaged.turned->xRotations.AddKey(wrong);
+			wrong.value = 0;
+			damaged.turned->xRotations.AddKey(wrong);
+			const auto read = damaged.Read();
+			assert(read.sequences.size() == 2);
+			for (const double time : { 0.0, 0.5, 1.5, 2.0 }) {
+				const Played played[]{ { &read.sequences[0], time } };
+				for (const auto& row : NodesAt(read.nodes, played)[lid].rotation) for (const auto value : row) assert(std::isfinite(value));
+			}
+			damaged.open->stopTime = std::numeric_limits<float>::quiet_NaN();
+			assert(damaged.Read().sequences.size() == 1);
+		}
+		// Each of many shapes with one look that many controllers change: what's kept stays within bounds.
+		{
+			Moving crowd;
+			const std::vector<nifly::Vector3> positions{ { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0 } };
+			const std::vector<nifly::Triangle> triangles{ { 0, 1, 2 } };
+			const std::vector<nifly::Vector2> uvs(3);
+			for (int i = 0; i < 400; ++i) crowd.nif.CreateShapeFromData("Door" + std::to_string(i), &positions, &triangles, &uvs)->ShaderPropertyRef()->index = crowd.door->ShaderPropertyRef()->index;
+			const auto link = crowd.open->controlledBlocks[2];
+			for (int i = 0; i < 400; ++i) {
+				auto again = link;
+				crowd.open->controlledBlocks.push_back(again);
+			}
+			std::size_t motions = 0;
+			for (const auto& sequence : crowd.Read().sequences) motions += sequence.motions.size();
+			assert(motions == 100000);
+		}
+		// Many managers with the same long list of names: it's read once, not for each.
+		{
+			Moving crowd;
+			constexpr std::uint32_t kManagers = 2000, kNames = 200000;
+			const auto [palette, paletteId] = crowd.Add<nifly::NiDefaultAVObjectPalette>();
+			for (std::uint32_t i = 0; i < kNames; ++i) {
+				nifly::AVObject entry;
+				entry.name.get() = "Lid";
+				entry.objectRef.index = crowd.nif.GetBlockID(crowd.lid);
+				palette->objects.push_back(entry);
+			}
+			crowd.manager->objectPaletteRef.index = paletteId;
+			auto* last = crowd.manager;
+			for (std::uint32_t i = 0; i < kManagers; ++i) {
+				const auto [next, id] = crowd.Add<nifly::NiControllerManager>();
+				next->objectPaletteRef.index = paletteId;
+				last->nextControllerRef.index = id;
+				last = next;
+			}
+			const auto bytes = Saved(crowd.nif);
+			const auto began = std::chrono::steady_clock::now();
+			std::string error;
+			const auto read = ReadModel(bytes, &error, Skins::Moving);
+			assert(read && read->sequences.size() == 2 && std::chrono::steady_clock::now() - began < std::chrono::seconds(1));
+		}
+	}
 }
 
 int main()
 {
 	TestCollision();
+	TestCurves();
+	TestMoving();
 	TestPosing();
 	TestHeadPart();
 	TestEffect();

@@ -174,6 +174,7 @@ if(TESWORLD_WITH_NIF)
 
 	add_library(tesworld_nif STATIC
 		src/nif/NifCollision.cpp
+		src/nif/NifMotion.cpp
 		src/nif/NifReader.cpp
 		src/nif/NifTextureRewrite.cpp
 		src/nif/NifWriter.cpp
