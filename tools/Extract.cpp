@@ -26,6 +26,9 @@ int main(int argc, char** argv)
 	for (const auto& error : files.ArchiveErrors()) {
 		std::cerr << "skipped " << error << '\n';
 	}
+	for (const auto& error : files.FolderErrors()) {
+		std::cerr << "skipped " << error << '\n';
+	}
 
 	int missing = 0;
 	for (int i = 3; i < argc; ++i) {

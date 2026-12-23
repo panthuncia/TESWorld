@@ -92,7 +92,8 @@ namespace tesworld::vfs
 	struct FileSystemOptions
 	{
 		// Folders of loose files, lowest priority first: the game's Data folder, or MO2's mods in priority order with
-		// overwrite last. Indexed once, so later lookups are case-insensitive on every OS.
+		// overwrite last. Indexed once, so later lookups are case-insensitive on every OS. Folders in them that are links
+		// are followed.
 		std::vector<std::filesystem::path> looseRoots;
 		// Archives, lowest priority first, in the order the game loads them: the INI's archive lists, then each
 		// plugin's own archives in load order. Loose files win over every archive.
@@ -129,6 +130,8 @@ namespace tesworld::vfs
 		// empty for any), sorted.
 		[[nodiscard]] std::vector<std::string> Enumerate(std::string_view a_folder, std::string_view a_extension = {}) const;
 		[[nodiscard]] const std::vector<std::string>& ArchiveErrors() const { return _archiveErrors; }
+		// The loose folders and files that couldn't be read when the folders were indexed, each with why: what's in them isn't found.
+		[[nodiscard]] const std::vector<std::string>& FolderErrors() const { return _folderErrors; }
 
 	private:
 		struct LooseFile
@@ -148,6 +151,7 @@ namespace tesworld::vfs
 		std::unordered_map<std::string, LooseFile, PathHash, std::equal_to<>> _loose;
 		std::vector<std::unique_ptr<BsaArchive>> _archives;
 		std::vector<std::string> _archiveErrors;
+		std::vector<std::string> _folderErrors;
 	};
 
 	// The archives the game loads for a load order, lowest priority first: the INI lists (sResourceArchiveList and

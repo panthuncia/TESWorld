@@ -3,18 +3,31 @@
 #include "tesworld/Math.h"
 #include "tesworld/NifMotion.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Meshes in a form that doesn't depend on the NIF library: a model read as world-ready triangle lists, and the scene
 // graph to write a Skyrim SE NIF from. Backed by nifly (GPL-3.0); a binary that links tesworld::nif is GPL.
 namespace tesworld::nif
 {
+	// The names of a model's shapes and nodes are the same in either case (ASCII), as the game compares them: what names a part
+	// of a model, a record or another file, is matched with these.
+	[[nodiscard]] constexpr char FoldName(char a_char) { return a_char >= 'A' && a_char <= 'Z' ? static_cast<char>(a_char - 'A' + 'a') : a_char; }
+	[[nodiscard]] constexpr bool SameName(std::string_view a_left, std::string_view a_right) { return std::ranges::equal(a_left, a_right, {}, FoldName, FoldName); }
+	// For maps and sets of them.
+	struct NameLess
+	{
+		using is_transparent = void;
+		[[nodiscard]] constexpr bool operator()(std::string_view a_left, std::string_view a_right) const { return std::ranges::lexicographical_compare(a_left, a_right, {}, FoldName, FoldName); }
+	};
+
 	enum class ShaderKind
 	{
 		None,

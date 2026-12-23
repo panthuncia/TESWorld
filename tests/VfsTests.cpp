@@ -183,6 +183,32 @@ int main()
 	const FileSystem broken(FileSystemOptions{ .archives = { data / "textures" / "a.dds" } });
 	assert(broken.ArchiveErrors().size() == 1);
 
+	// Folders that are links are followed, a loop of them once, and one that leads nowhere is passed over.
+	const auto linked = root / "linked", elsewhere = root / "elsewhere";
+	WriteText(linked / "textures" / "own.dds", "own");
+	WriteText(elsewhere / "deep" / "c.dds", "through a link");
+	std::error_code refused;  // Windows lets not everyone make links
+	std::filesystem::create_directory_symlink(elsewhere, linked / "textures" / "far", refused);
+	if (!refused) {
+		std::filesystem::create_directory_symlink(linked, linked / "textures" / "loop");
+		std::filesystem::create_directory_symlink(linked / "textures", elsewhere / "back");
+		std::filesystem::create_directory_symlink(root / "nowhere", linked / "gone");
+		const FileSystem through(FileSystemOptions{ .looseRoots = { linked } });
+		assert(AsText(through.Read("textures\\far\\deep\\c.dds")) == "through a link");
+		assert(through.Enumerate("", ".dds").size() == 2 && through.FolderErrors().empty());
+	}
+
+	// A folder that can't be read is said to be that, and the rest is there.
+	std::filesystem::permissions(elsewhere / "deep", std::filesystem::perms::none);
+	std::error_code unreadable;
+	(void)std::filesystem::directory_iterator(elsewhere / "deep", unreadable);
+	if (unreadable) {  // not for an administrator, nor on Windows
+		WriteText(elsewhere / "d.dds", "beside it");
+		const FileSystem closed(FileSystemOptions{ .looseRoots = { elsewhere } });
+		assert(closed.Exists("d.dds") && closed.FolderErrors().size() == 1 && closed.FolderErrors().front().contains("deep"));
+	}
+	std::filesystem::permissions(elsewhere / "deep", std::filesystem::perms::owner_all);
+
 	std::filesystem::remove_all(root);
 	std::cout << "tesworld vfs tests passed\n";
 	return 0;

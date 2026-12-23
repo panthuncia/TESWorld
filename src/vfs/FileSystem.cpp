@@ -32,36 +32,68 @@ namespace tesworld::vfs
 			std::size_t root{ 0 };
 			std::filesystem::path path;
 			std::string relative;
+			// The real folder of each link it was reached through. Empty for most.
+			std::vector<std::filesystem::path> links;
 		};
+
+		// Whether an error is one of reading, not of there being nothing.
+		bool Blocked(const std::error_code& a_error)
+		{
+			return a_error && a_error != std::errc::no_such_file_or_directory && a_error != std::errc::not_a_directory;
+		}
+
+		bool Holds(const std::filesystem::path& a_folder, const std::filesystem::path& a_inner)
+		{
+			return std::mismatch(a_folder.begin(), a_folder.end(), a_inner.begin(), a_inner.end()).first == a_folder.end();
+		}
 
 		// Every root's files, each directory listed as a task of its own: a mod with a hundred thousand loose files no
 		// longer holds the rest up. Within a root a path is listed once; sorted, so which of two spellings of one path
-		// wins doesn't depend on timing.
-		std::vector<LooseIndex> IndexRoots(const std::vector<std::filesystem::path>& a_roots)
+		// wins doesn't depend on timing. Links are followed, as the game follows them, but for one to a folder that leads back
+		// to it: a loop. a_errors gets the folders that can't be read.
+		std::vector<LooseIndex> IndexRoots(const std::vector<std::filesystem::path>& a_roots, std::vector<std::string>& a_errors)
 		{
+			std::mutex errorsMutex;
+			const auto report = [&](const std::filesystem::path& a_path, const std::error_code& a_error) {
+				if (!Blocked(a_error)) return;
+				std::scoped_lock lock(errorsMutex);
+				a_errors.push_back(platform::PathToUtf8(a_path) + ": " + a_error.message());
+			};
 			std::vector<LooseIndex> indexes(a_roots.size());
 			std::vector<std::mutex> mutexes(a_roots.size());
 			std::vector<Directory> roots;
 			for (std::size_t i = 0; i < a_roots.size(); ++i) {
 				std::error_code ec;
-				if (std::filesystem::is_directory(a_roots[i], ec)) roots.push_back({ i, a_roots[i], {} });
+				if (std::filesystem::is_directory(a_roots[i], ec)) roots.push_back({ i, a_roots[i], {}, {} });
+				else report(a_roots[i], ec);
 			}
 			oneapi::tbb::parallel_for_each(roots.begin(), roots.end(), [&](const Directory& a_directory, oneapi::tbb::feeder<Directory>& a_feeder) {
 				TW_ZONE("index directory");
 				LooseIndex files;
-				std::error_code ec;
-				const auto options = std::filesystem::directory_options::skip_permission_denied;
-				for (auto it = std::filesystem::directory_iterator(a_directory.path, options, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+				std::error_code unlisted;
+				for (auto it = std::filesystem::directory_iterator(a_directory.path, unlisted); !unlisted && it != std::filesystem::directory_iterator(); it.increment(unlisted)) {
+					std::error_code ec;
 					const auto name = it->path().filename().u8string();
 					auto relative = a_directory.relative;
 					if (!relative.empty()) relative.push_back('/');
 					relative.append(name.begin(), name.end());
-					if (it->is_directory(ec) && !it->is_symlink(ec)) {
-						a_feeder.add(Directory{ a_directory.root, it->path(), std::move(relative) });
+					if (it->is_directory(ec)) {
+						auto links = a_directory.links;
+						// A symbolic link, or on Windows a junction.
+						if (it->symlink_status(ec).type() != std::filesystem::file_type::directory) {
+							const auto target = std::filesystem::canonical(it->path(), ec);
+							if (!ec) links.push_back(std::filesystem::canonical(a_directory.path, ec));
+							if (ec) {
+								report(it->path(), ec);
+								continue;
+							}
+							if (std::ranges::any_of(links, [&](const auto& from) { return Holds(target, from); })) continue;
+						}
+						a_feeder.add(Directory{ a_directory.root, it->path(), std::move(relative), std::move(links) });
 						continue;
 					}
 					if (!it->is_regular_file(ec)) {
-						ec.clear();
+						report(it->path(), ec);
 						continue;
 					}
 					// Plugins, archives and MO2's metadata are not assets.
@@ -74,8 +106,8 @@ namespace tesworld::vfs
 					const auto size = it->file_size(ec);
 					const auto time = ec ? std::filesystem::file_time_type{} : it->last_write_time(ec);
 					files.emplace_back(std::move(normalized), IndexedFile{ .path = it->path(), .size = ec ? 0 : size, .time = time.time_since_epoch().count() });
-					ec.clear();
 				}
+				report(a_directory.path, unlisted);
 				if (files.empty()) return;
 				std::scoped_lock lock(mutexes[a_directory.root]);
 				auto& index = indexes[a_directory.root];
@@ -84,6 +116,7 @@ namespace tesworld::vfs
 			oneapi::tbb::parallel_for(std::size_t{ 0 }, indexes.size(), [&](std::size_t i) {
 				std::ranges::sort(indexes[i], [](const auto& a, const auto& b) { return std::tie(a.first, a.second.path) < std::tie(b.first, b.second.path); });
 			});
+			std::ranges::sort(a_errors);
 			return indexes;
 		}
 
@@ -97,7 +130,7 @@ namespace tesworld::vfs
 
 	FileSystem::FileSystem(FileSystemOptions a_options)
 	{
-		auto indexes = IndexRoots(a_options.looseRoots);
+		auto indexes = IndexRoots(a_options.looseRoots, _folderErrors);
 		// Later roots have priority, so they overwrite earlier entries.
 		{
 			TW_ZONE("merge loose roots");
