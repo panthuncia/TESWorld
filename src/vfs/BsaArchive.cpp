@@ -20,6 +20,8 @@ namespace tesworld::vfs
 		constexpr std::uint32_t kFlagCompressed = 0x0004u;
 		constexpr std::uint32_t kFlagEmbeddedNames = 0x0100u;
 		constexpr std::uint32_t kSizeCompressionToggle = 0x40000000u;
+		constexpr std::uint32_t kFileRecordSize = 16u;  // hash, size, offset
+		constexpr std::uint64_t kLargestExpansion = 1032u;  // deflate's limit; LZ4's is 255
 
 		template <class T>
 		T ReadPod(std::istream& a_input)
@@ -117,6 +119,16 @@ namespace tesworld::vfs
 				throw std::runtime_error("archive does not store folder and file names");
 			}
 
+			// The header's counts size the tables, so they are held against the file first.
+			const std::uint64_t fileSize = archive->_fileSize;
+			const std::uint64_t folderRecordSize = archive->_version == 105u ? 24u : 16u;
+			if (foldersOffset > fileSize || folderCount > (fileSize - foldersOffset) / folderRecordSize) {
+				throw std::runtime_error("the folder table does not fit the archive");
+			}
+			if (fileCount > fileSize / kFileRecordSize) {
+				throw std::runtime_error("the file table does not fit the archive");
+			}
+
 			std::vector<std::uint32_t> folderFileCounts(folderCount);
 			input.seekg(foldersOffset, std::ios::beg);
 			for (std::uint32_t i = 0; i < folderCount; ++i) {
@@ -163,7 +175,7 @@ namespace tesworld::vfs
 			// The names into one buffer (the header's lengths are its size, give or take), each file a slot of the table.
 			auto& names = archive->_names;
 			auto& slots = archive->_slots;
-			names.reserve(std::size_t{ folderNamesLength } + fileNamesLength + files.size());
+			names.reserve(static_cast<std::size_t>((std::min<std::uint64_t>)(std::uint64_t{ folderNamesLength } + fileNamesLength, fileSize)) + files.size());
 			slots.reserve(files.size());
 			std::string name, joined, normalized;
 			for (const auto& file : files) {
@@ -242,6 +254,7 @@ namespace tesworld::vfs
 		const auto size = entry->size & ~kSizeCompressionToggle;
 		const bool toggled = (entry->size & kSizeCompressionToggle) != 0;
 		const bool compressed = toggled != ((_flags & kFlagCompressed) != 0);
+		if (entry->offset > _fileSize || size > _fileSize - entry->offset) return std::nullopt;
 		const auto slice = [&](std::vector<std::uint8_t> a_bytes) {
 			const auto from = (std::min<std::uint64_t>)(a_offset, a_bytes.size());
 			const auto to = from + (std::min<std::uint64_t>)(a_length, a_bytes.size() - from);
@@ -291,6 +304,9 @@ namespace tesworld::vfs
 			if (!input) {
 				throw std::runtime_error("failed to open archive");
 			}
+			if (entry->offset > _fileSize || size > _fileSize - entry->offset) {
+				throw std::runtime_error("the file does not fit the archive");
+			}
 			input.seekg(entry->offset, std::ios::beg);
 			std::vector<std::uint8_t> raw(size);
 			input.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
@@ -321,6 +337,9 @@ namespace tesworld::vfs
 			std::uint32_t expected{};
 			std::memcpy(&expected, payload.data(), sizeof(expected));
 			payload = payload.subspan(sizeof(std::uint32_t));
+			if (expected > (payload.size() + 1u) * kLargestExpansion) {
+				throw std::runtime_error("the stated size is more than the payload can hold");
+			}
 			std::vector<std::uint8_t> output(expected);
 			if (_version == 105u) {
 				LZ4F_decompressionContext_t context = nullptr;
@@ -331,8 +350,17 @@ namespace tesworld::vfs
 				std::size_t outSize = output.size();
 				std::size_t inSize = payload.size();
 				result = LZ4F_decompress(context, output.data(), &outSize, payload.data(), &inSize, nullptr);
+				// Not at the frame's end: a frame that still gives a byte is longer than the stated size. (A missing end mark alone is accepted.)
+				bool longer = false;
+				if (!LZ4F_isError(result) && result != 0 && outSize == output.size()) {
+					std::uint8_t extra = 0;
+					std::size_t extraSize = sizeof(extra);
+					std::size_t restSize = payload.size() - inSize;
+					result = LZ4F_decompress(context, &extra, &extraSize, payload.data() + inSize, &restSize, nullptr);
+					longer = extraSize != 0;
+				}
 				const auto freed = LZ4F_freeDecompressionContext(context);
-				if (LZ4F_isError(result) || LZ4F_isError(freed) || outSize != output.size()) {
+				if (LZ4F_isError(result) || LZ4F_isError(freed) || longer || outSize != output.size()) {
 					throw std::runtime_error("LZ4 decompression failed");
 				}
 			} else {
