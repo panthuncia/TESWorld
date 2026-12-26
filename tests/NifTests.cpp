@@ -236,6 +236,29 @@ namespace
 		assert(Near(shader.effectFalloff.x, 0.9f) && Near(shader.effectFalloff.y, 0.3f) && Near(shader.effectFalloff.z, 1.0f) && Near(shader.effectFalloff.w, 0.25f));
 	}
 
+	// What only the Creation Kit shows: a shape by its own name, and all below a node by the node's.
+	void TestEditorParts()
+	{
+		nifly::NifFile nif;
+		nif.Create(nifly::NiVersion::getSSE());
+		const std::vector<nifly::Vector3> positions{ { 0, 0, 0 }, { 1, 0, 0 }, { 0, 1, 0 } };
+		const std::vector<nifly::Vector2> uvs(3);
+		const std::vector<nifly::Triangle> triangles{ { 0, 1, 2 } };
+		nif.CreateShapeFromData("Bench", &positions, &triangles, &uvs);
+		nif.CreateShapeFromData("MarkerX:0", &positions, &triangles, &uvs);
+		auto* node = nif.AddNode("EditorMarker", nifly::MatTransform());
+		nif.SetParentNode(nif.CreateShapeFromData("Sitter", &positions, &triangles, &uvs), node);
+		const auto bytes = Saved(nif);
+
+		std::string error;
+		const auto game = ReadModel(bytes, &error), editor = ReadModel(bytes, &error, Skins::Stored, EditorParts::Kept);
+		assert(game && game->shapes.size() == 1 && game->shapes[0].name == "Bench" && !game->shapes[0].editorOnly);
+		// What's below a node left out isn't counted.
+		assert(game->skippedShapes == 1 && game->editorPartsLeft);
+		assert(editor && editor->shapes.size() == 3 && editor->skippedShapes == 0 && !editor->editorPartsLeft);
+		for (const auto& shape : editor->shapes) assert(shape.editorOnly == (shape.name != "Bench"));
+	}
+
 	// Havok shapes under a node that stands somewhere, as triangles in the game's units.
 	void TestCollision()
 	{
@@ -599,6 +622,7 @@ namespace
 
 int main()
 {
+	TestEditorParts();
 	TestCollision();
 	TestCurves();
 	TestMoving();

@@ -122,6 +122,7 @@ namespace tesworld::nif
 		std::vector<std::uint16_t> bodyParts;
 		Shader shader;
 		bool skinned{ false };
+		bool editorOnly{ false };  // EditorParts::Kept: the Creation Kit alone shows it
 		std::optional<Skin> skin;  // Skins::Kept and Moving
 		int node{ -1 };            // Skins::Moving: one of its own, where its corners are
 	};
@@ -148,6 +149,8 @@ namespace tesworld::nif
 		std::vector<Sequence> sequences;
 		// Shapes left out: hidden, collision, editor markers, particles, or geometry nifly can't read.
 		std::uint32_t skippedShapes{ 0 };
+		// Whether something was left out that the Creation Kit alone shows (EditorParts::Left).
+		bool editorPartsLeft{ false };
 	};
 
 	// Skinned shapes' vertices are in a space of each shape's own.
@@ -159,8 +162,16 @@ namespace tesworld::nif
 		Moving,  // the same, for the model's own nodes: each shape is one too, those that a controller may show are there, and it says how they move
 	};
 
+	// What only the Creation Kit shows of a model, by its name: a marker, or the marker an effect or a piece of furniture brings.
+	enum class EditorParts
+	{
+		Left,  // as the game does
+		Kept,  // among the others, each saying so
+	};
+
 	// A block is read once, however often a damaged file lists it.
-	[[nodiscard]] std::optional<Model> ReadModel(std::span<const std::uint8_t> a_bytes, std::string* a_error = nullptr, Skins a_skins = Skins::Stored);
+	[[nodiscard]] std::optional<Model> ReadModel(std::span<const std::uint8_t> a_bytes, std::string* a_error = nullptr, Skins a_skins = Skins::Stored,
+		EditorParts a_editorParts = EditorParts::Left);
 
 	// What a model collides as, in model space and the game's units: each of its Havok shapes as triangles, a round one as a
 	// coarse one. A convex radius isn't added.

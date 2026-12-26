@@ -262,7 +262,7 @@ namespace tesworld::nif
 		}
 
 		// a_nodes: where the model's nodes are, to pose skinned shapes by, or to say what they hang on.
-		void ReadShape(nifly::NifFile& a_nif, nifly::NiShape* a_shape, const Transform& a_toModel, Model& a_model, const NodeTransforms& a_nodes, Skins a_skins)
+		void ReadShape(nifly::NifFile& a_nif, nifly::NiShape* a_shape, const Transform& a_toModel, Model& a_model, const NodeTransforms& a_nodes, Skins a_skins, bool a_editorOnly)
 		{
 			std::vector<nifly::Vector3> positions;
 			std::vector<nifly::Triangle> triangles;
@@ -275,6 +275,7 @@ namespace tesworld::nif
 			shape.name = a_shape->name.get();
 			shape.blockType = a_shape->GetBlockName();
 			shape.skinned = a_shape->IsSkinned();
+			shape.editorOnly = a_editorOnly;
 			shape.shader = ReadShader(a_nif, a_shape);
 
 			if (a_skins == Skins::Moving) if (const auto own = a_nodes.find(a_shape); own != a_nodes.end()) shape.node = own->second.number;
@@ -353,27 +354,31 @@ namespace tesworld::nif
 			return false;
 		}
 
-		void ReadShapes(nifly::NifFile& a_nif, nifly::NiNode* a_root, Model& a_model, const NodeTransforms& a_nodes, Skins a_skins)
+		void ReadShapes(nifly::NifFile& a_nif, nifly::NiNode* a_root, Model& a_model, const NodeTransforms& a_nodes, Skins a_skins, EditorParts a_editorParts)
 		{
+			std::set<const nifly::NiAVObject*> editorOnly;  // nodes, and all below them
 			std::set<int> shown;  // hidden, until a controller shows them
 			for (const auto& sequence : a_model.sequences) {
 				for (const auto& motion : sequence.motions) if (motion.what == Moves::Seen) shown.insert(motion.node);
 			}
-			Traversal(a_nif, [&](nifly::NiAVObject* a_object, const Transform& a_parentToModel) {
+			Traversal(a_nif, [&](nifly::NiAVObject* a_object, const Transform& a_parentToModel, nifly::NiNode* a_parent) {
 				auto* shape = dynamic_cast<nifly::NiShape*>(a_object);
-				// Hidden objects (flag bit 0) and editor markers never render.
+				// Hidden objects (flag bit 0) never render, and editor markers only in the editor.
 				const auto hidden = (a_object->flags & 0x1u) != 0 && [&] {
 					const auto node = shown.empty() ? a_nodes.end() : a_nodes.find(a_object);
 					return node == a_nodes.end() || !shown.contains(node->second.number);
 				}();
-				if (hidden || IsEditorOnly(a_object->name.get())) {
+				const auto editor = editorOnly.contains(a_parent) || IsEditorOnly(a_object->name.get());
+				if (hidden || (editor && a_editorParts == EditorParts::Left)) {
 					if (shape) ++a_model.skippedShapes;
+					if (!hidden) a_model.editorPartsLeft = true;
 					return Into::None;
 				}
 				if (shape) {
-					ReadShape(a_nif, shape, a_parentToModel, a_model, a_nodes, a_skins);
+					ReadShape(a_nif, shape, a_parentToModel, a_model, a_nodes, a_skins, editor);
 					return Into::None;
 				}
+				if (editor) editorOnly.insert(a_object);
 				// A switch node shows one child at a time; LOD takes the first.
 				return std::string_view(a_object->GetBlockName()) == "NiSwitchNode" ? Into::First : Into::All;
 			}).Run(a_root);
@@ -467,7 +472,7 @@ namespace tesworld::nif
 		}
 	}
 
-	std::optional<Model> ReadModel(std::span<const std::uint8_t> a_bytes, std::string* a_error, Skins a_skins)
+	std::optional<Model> ReadModel(std::span<const std::uint8_t> a_bytes, std::string* a_error, Skins a_skins, EditorParts a_editorParts)
 	{
 		try {
 			std::ispanstream stream(std::span<const char>(reinterpret_cast<const char*>(a_bytes.data()), a_bytes.size()));
@@ -487,7 +492,7 @@ namespace tesworld::nif
 					for (const auto& [object, placed] : nodes) numbers.emplace(object, placed.number);
 					model.sequences = ReadSequences(nif, numbers);
 				}
-				ReadShapes(nif, root, model, nodes, a_skins);
+				ReadShapes(nif, root, model, nodes, a_skins, a_editorParts);
 				for (auto& extra : root->extraDataRefs) {
 					if (!told) break;
 					const auto* graph = nif.GetHeader().GetBlock<nifly::BSBehaviorGraphExtraData>(extra);
